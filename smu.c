@@ -48,7 +48,7 @@ static struct {
 
   // Internal tracker to determine the minimum interval required to
   //  refresh the metrics table.
-  u32 pm_jiffies;
+  unsigned long pm_jiffies;
 
   // Virtual addresses mapped to physical DRAM bases for PM table.
   u8 __iomem *pm_table_virt_addr;
@@ -166,73 +166,57 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
 
   mutex_lock(&amd_smu_mutex);
 
-  // Step 1: Wait until the RSP register is non-zero.
-  retries = smu_timeout_attempts;
-  do
+  // Wait for an idle mailbox without unsigned retry underflow.
+  tmp = 0;
+  for (retries = smu_timeout_attempts; retries > 0; --retries) {
     if (smu_read_address(dev, rsp_addr, &tmp) != SMU_Return_OK) {
       mutex_unlock(&amd_smu_mutex);
-      pr_warn("Failed to perform initial probe on SMU RSP!\n");
-
       return SMU_Return_PCIFailed;
     }
-  while (tmp == 0 && retries--);
-
-  // Step 1.b: A command is still being processed meaning
-  //  a new command cannot be issued.
-  if (!retries && !tmp) {
+    if (tmp != 0)
+      break;
+  }
+  if (tmp == 0) {
     mutex_unlock(&amd_smu_mutex);
-    pr_debug("SMU Service Request Failed: Timeout on initial wait for mailbox "
-             "availability.");
-
     return SMU_Return_CommandTimeout;
   }
 
-  // Step 2: Write zero (0) to the RSP register.
-  smu_write_address(dev, rsp_addr, 0);
-
-  // Step 3: Write the argument(s) into the argument register(s).
-  for (i = 0; i < SMU_REQ_MAX_ARGS; i++)
-    smu_write_address(dev, args_addr + (i * 4), args->args[i]);
-
-  // Step 4: Write the message Id into the Message ID register.
-  smu_write_address(dev, cmd_addr, op);
-
-  // Step 5: Wait until the Response register is non-zero.
-  do
-    if (smu_read_address(dev, rsp_addr, &tmp) != SMU_Return_OK) {
+  // Fail closed if any mailbox write fails; do not send a partial request.
+  if (smu_write_address(dev, rsp_addr, 0) != SMU_Return_OK) {
+    mutex_unlock(&amd_smu_mutex);
+    return SMU_Return_PCIFailed;
+  }
+  for (i = 0; i < SMU_REQ_MAX_ARGS; i++) {
+    if (smu_write_address(dev, args_addr + (i * 4), args->args[i]) != SMU_Return_OK) {
       mutex_unlock(&amd_smu_mutex);
-      pr_warn("Failed to perform probe on SMU RSP!\n");
-
       return SMU_Return_PCIFailed;
     }
-  while (tmp == 0 && retries--);
-
-  // Step 6: If the Response register contains OK, then SMU has finished
-  // processing
-  //  the message.
-  if (tmp != SMU_Return_OK && !retries) {
+  }
+  if (smu_write_address(dev, cmd_addr, op) != SMU_Return_OK) {
     mutex_unlock(&amd_smu_mutex);
-
-    // The RSP register is still 0, the SMU is still processing the request or
-    // has frozen. Either way the command has timed out so indicate as such.
-    if (!tmp) {
-      pr_debug("SMU Service Request Failed: Timeout on command (0x%x) after %d "
-               "attempts.",
-               op, smu_timeout_attempts);
-
-      return SMU_Return_CommandTimeout;
-    }
-
-    pr_debug("SMU Service Request Failed: Response %Xh was unexpected.", tmp);
-    return tmp;
+    return SMU_Return_PCIFailed;
   }
 
-  // Step 7: If a return argument is expected, the Argument register may be read
-  //  at this time.
-  for (i = 0; i < SMU_REQ_MAX_ARGS; i++)
-    if (smu_read_address(dev, args_addr + (i * 4), &args->args[i]) !=
-        SMU_Return_OK)
-      pr_warn("Failed to fetch SMU ARG [%d]!\n", i);
+  tmp = 0;
+  for (retries = smu_timeout_attempts; retries > 0; --retries) {
+    if (smu_read_address(dev, rsp_addr, &tmp) != SMU_Return_OK) {
+      mutex_unlock(&amd_smu_mutex);
+      return SMU_Return_PCIFailed;
+    }
+    if (tmp != 0)
+      break;
+  }
+  if (tmp != SMU_Return_OK) {
+    mutex_unlock(&amd_smu_mutex);
+    return tmp ? tmp : SMU_Return_CommandTimeout;
+  }
+
+  for (i = 0; i < SMU_REQ_MAX_ARGS; i++) {
+    if (smu_read_address(dev, args_addr + (i * 4), &args->args[i]) != SMU_Return_OK) {
+      mutex_unlock(&amd_smu_mutex);
+      return SMU_Return_PCIFailed;
+    }
+  }
 
   mutex_unlock(&amd_smu_mutex);
 
@@ -638,6 +622,11 @@ void smu_cleanup(void) {
     g_smu.pm_table_virt_addr_alt = NULL;
   }
 
+  g_smu.pm_dram_base = 0;
+  g_smu.pm_dram_base_alt = 0;
+  g_smu.pm_dram_map_size = 0;
+  g_smu.pm_dram_map_size_alt = 0;
+  g_smu.pm_jiffies = 0;
   // Set SMU state to uninitialized, requiring a call to smu_init() again.
   g_smu.codename = CODENAME_UNDEFINED;
 }
@@ -662,7 +651,13 @@ u32 smu_get_version(struct pci_dev *dev, enum smu_mailbox mb) {
 
 enum smu_if_version smu_get_mp1_if_version(void) { return g_smu.mp1_if_ver; }
 
+static u64 read_dram_base(struct pci_dev *dev, struct pm_probe_trace *trace);
+
 u64 smu_get_dram_base_address(struct pci_dev *dev) {
+  return read_dram_base(dev, NULL);
+}
+
+static u64 read_dram_base(struct pci_dev *dev, struct pm_probe_trace *trace) {
   u32 fn[3], ret, parts[2];
   smu_req_args_t args;
 
@@ -718,6 +713,8 @@ u64 smu_get_dram_base_address(struct pci_dev *dev) {
 BASE_ADDR_CLASS_1:
   args.s.arg0 = args.s.arg1 = 1;
   ret = smu_send_command(dev, fn[0], &args, type);
+  if (trace)
+    trace->base_status = ret;
 
   return ret != SMU_Return_OK ? ret : args.s.arg0 | ((u64)args.s.arg1 << 32);
 
@@ -1224,6 +1221,11 @@ u32 smu_update_pmtable_size(u32 version) {
 
 enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
                                       size_t *len) {
+  return smu_read_pm_table_traced(dev, dst, len, NULL);
+}
+
+enum smu_return_val smu_read_pm_table_traced(struct pci_dev *dev, unsigned char *dst,
+                                      size_t *len, struct pm_probe_trace *trace) {
   u32 ret, version, size;
 
   // The DRAM base does not change after boot meaning it only needs to be
@@ -1232,13 +1234,14 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
   // well,
   //  at least when running the same AGESA version.
   if (g_smu.pm_dram_base == 0 || g_smu.pm_dram_map_size == 0) {
-    g_smu.pm_dram_base = smu_get_dram_base_address(dev);
+    g_smu.pm_dram_base = read_dram_base(dev, trace);
 
     // Verify returned value isn't an SMU return value.
-    if (g_smu.pm_dram_base < 0xFF && g_smu.pm_dram_base >= 0) {
+    if (g_smu.pm_dram_base <= 0xFF) {
       pr_err("Unable to receive the DRAM base address: %X",
              (u8)g_smu.pm_dram_base);
-      return g_smu.pm_dram_base;
+      return g_smu.pm_dram_base <= SMU_Return_OK ?
+             SMU_Return_Failed : g_smu.pm_dram_base;
     }
 
     // Should help us catch where we missed table version initialization in the
@@ -1262,6 +1265,8 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
         g_smu.codename == CODENAME_HAWKPOINT ||
         g_smu.codename == CODENAME_STORMPEAK) {
       ret = smu_get_pm_table_version(dev, &version);
+      if (trace)
+        trace->version_status = ret;
 
       if (ret != SMU_Return_OK) {
         pr_err("Failed to get PM Table version with error: %X\n", ret);
@@ -1298,9 +1303,23 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
   // Use a minimum interval of 1 ms.
   if (!g_smu.pm_jiffies ||
       time_after(jiffies, g_smu.pm_jiffies + msecs_to_jiffies(1))) {
-    g_smu.pm_jiffies = jiffies;
-
     ret = smu_transfer_table_to_dram(dev);
+    if (trace) {
+      trace->transfer_status = ret;
+      /* Strix Halo boot, sysfs and snapshot reads share retries. Each send releases
+       * the mailbox lock before sleeping. Keep the original status. */
+      if (g_smu.codename == CODENAME_STRIXHALO &&
+          ret == SMU_Return_CmdRejectedPrereq) {
+        usleep_range(10000, 10500);
+        ret = smu_transfer_table_to_dram(dev);
+        trace->retry10_status = ret;
+        if (ret == SMU_Return_CmdRejectedPrereq) {
+          usleep_range(100000, 101000);
+          ret = smu_transfer_table_to_dram(dev);
+          trace->retry100_status = ret;
+        }
+      }
+    }
     if (ret != SMU_Return_OK)
       return ret;
 
@@ -1309,6 +1328,7 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
       if (ret != SMU_Return_OK)
         return ret;
     }
+    g_smu.pm_jiffies = jiffies;
   }
 
   // Primary PM Table size
@@ -1349,4 +1369,55 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
                   g_smu.pm_dram_map_size_alt);
 
   return SMU_Return_OK;
+}
+
+/* Called only under pm_read_lock. Never change the legacy mapping size. */
+int smu_halo_snapshot(struct pci_dev *dev, u8 *dst)
+{
+  struct pm_probe_trace trace = {};
+  smu_req_args_t args;
+  enum smu_return_val status;
+  size_t len = HALO_FULL_PM_SIZE;
+  void __iomem *map;
+  u64 base;
+
+  if (!dev || g_smu.codename != CODENAME_STRIXHALO ||
+      !g_smu.pm_table_virt_addr || g_smu.pm_dram_map_size != 0xe50 ||
+      g_smu.pm_dram_map_size_alt)
+    return -ENODEV;
+
+  smu_args_init(&args, 0);
+  status = smu_send_command(dev, 0x06, &args, MAILBOX_TYPE_RSMU);
+  if (status != SMU_Return_OK || args.s.arg0 != HALO_FULL_PM_VERSION ||
+      args.s.arg1 != HALO_FULL_PM_SIZE) {
+    pr_warn_ratelimited("gfxco4-snapshot: 06=0x%02x version=%#x size=%#x\n",
+                        status, args.s.arg0, args.s.arg1);
+    return -EIO;
+  }
+  base = read_dram_base(dev, &trace);
+  if (trace.base_status != SMU_Return_OK || base != g_smu.pm_dram_base ||
+      base < PAGE_SIZE || base > U64_MAX - HALO_FULL_PM_SIZE) {
+    pr_warn_ratelimited("gfxco4-snapshot: 66=0x%02x invalid or changed base\n",
+                        trace.base_status);
+    return -EIO;
+  }
+
+  /* Force exactly one refresh sequence, including the existing FD retries.
+   * The legacy prefix copy is private and discarded on any error. */
+  g_smu.pm_jiffies = 0;
+  status = smu_read_pm_table_traced(dev, dst, &len, &trace);
+  if (status != SMU_Return_OK || len != 0xe50 ||
+      trace.transfer_status != SMU_Return_OK)
+    pr_info_ratelimited("gfxco4-snapshot: transfer65=0x%02x retry10=0x%02x retry100=0x%02x overall=0x%02x len=%zu\n",
+                        trace.transfer_status, trace.retry10_status,
+                        trace.retry100_status, status, len);
+  if (status != SMU_Return_OK || len != 0xe50)
+    return -EIO;
+
+  map = ioremap_cache(base, HALO_FULL_PM_SIZE);
+  if (!map)
+    return -ENOMEM;
+  memcpy_fromio(dst, map, HALO_FULL_PM_SIZE);
+  iounmap(map);
+  return 0;
 }

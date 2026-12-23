@@ -215,6 +215,21 @@ enum smu_return_val smu_get_pm_table_version(struct pci_dev* dev, u32* version);
  *
  * Returns an smu_return_val indicating the status of the operation.
  */
+/* Zero indicates no command was sent. SMU status zero is translated to timeout. */
+#define HALO_FULL_PM_SIZE 0x1028
+#define HALO_FULL_PM_VERSION 0x64020c
+int smu_halo_snapshot(struct pci_dev *dev, u8 *dst);
+
+struct pm_probe_trace {
+    u32 base_status;
+    u32 version_status;
+    u32 transfer_status;
+    u32 retry10_status;
+    u32 retry100_status;
+};
+enum smu_return_val smu_read_pm_table_traced(struct pci_dev *dev, unsigned char *dst,
+    size_t *len, struct pm_probe_trace *trace);
+
 enum smu_return_val smu_read_pm_table(struct pci_dev* dev, unsigned char* dst, size_t* len);
 
 int smu_smn_rw_address(struct pci_dev *dev, u32 address, u32 *value, int write);

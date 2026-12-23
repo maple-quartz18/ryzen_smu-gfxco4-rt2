@@ -8,6 +8,11 @@
 #include <linux/errno.h>
 #include <linux/string.h>
 #include <linux/init.h>
+#include <linux/workqueue.h>
+#include <linux/mutex.h>
+#include <linux/fs.h>
+#include <linux/miscdevice.h>
+#include <linux/slab.h>
 #include <linux/kobject.h>
 #include <linux/sysfs.h>
 #include <uapi/linux/stat.h>
@@ -21,7 +26,7 @@
 
 MODULE_AUTHOR("Leonardo Gates <leogatesx9r@protonmail.com>");
 MODULE_DESCRIPTION("AMD Ryzen SMU Command Driver");
-MODULE_VERSION("0.1.7");
+MODULE_VERSION("0.1.7-gfxco4-trace-retry500-rt2");
 MODULE_LICENSE("GPL");
 
 #define MSEC_TO_NSEC(x)                    (x * 1000000)
@@ -44,7 +49,7 @@ MODULE_LICENSE("GPL");
 #define PCI_DEVICE_ID_AMD_MI200_ROOT        0x14bb
 #define PCI_DEVICE_ID_AMD_MI300_ROOT        0x14f8
 
-#define MAX_ATTRS_LEN                      13
+#define MAX_ATTRS_LEN                      15
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
     #error "Unsupported kernel version. Minimum: v4.19"
@@ -110,12 +115,92 @@ static ssize_t codename_show(struct kobject *kobj, struct kobj_attribute *attr, 
     return sprintf(buff, "%02d\n", smu_get_codename());
 }
 
-static ssize_t pm_table_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
-    if (smu_read_pm_table(g_driver.device, g_driver.pm_table, &g_driver.pm_table_read_size) != SMU_Return_OK)
-        return 0;
+static DEFINE_MUTEX(pm_read_lock);
+static bool snapshot_registered;
 
-    memcpy(buff, g_driver.pm_table, g_driver.pm_table_read_size);
-    return g_driver.pm_table_read_size;
+static int snapshot_open(struct inode *inode, struct file *file)
+{
+    u8 *copy;
+    int ret;
+
+    if (file->f_mode & FMODE_WRITE)
+        return -EACCES;
+    copy = kzalloc(HALO_FULL_PM_SIZE, GFP_KERNEL);
+    if (!copy)
+        return -ENOMEM;
+    mutex_lock(&pm_read_lock);
+    ret = smu_halo_snapshot(g_driver.device, copy);
+    mutex_unlock(&pm_read_lock);
+    if (ret) {
+        kfree(copy);
+        return ret;
+    }
+    file->private_data = copy;
+    return 0;
+}
+
+static ssize_t snapshot_read(struct file *file, char __user *buf, size_t count,
+                             loff_t *pos)
+{
+    return simple_read_from_buffer(buf, count, pos, file->private_data,
+                                   HALO_FULL_PM_SIZE);
+}
+
+static loff_t snapshot_seek(struct file *file, loff_t off, int whence)
+{
+    return fixed_size_llseek(file, off, whence, HALO_FULL_PM_SIZE);
+}
+
+static int snapshot_release(struct inode *inode, struct file *file)
+{
+    kfree(file->private_data);
+    return 0;
+}
+
+static const struct file_operations snapshot_ops = {
+    .owner = THIS_MODULE,
+    .open = snapshot_open,
+    .read = snapshot_read,
+    .llseek = snapshot_seek,
+    .release = snapshot_release,
+};
+
+static struct miscdevice snapshot_dev = {
+    .minor = MISC_DYNAMIC_MINOR,
+    .name = "ryzen_smu_pm_snapshot",
+    .fops = &snapshot_ops,
+    .mode = 0400,
+};
+
+static ssize_t pm_table_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
+    size_t len = g_driver.pm_table_read_size;
+    ssize_t result = -EIO;
+    struct pm_probe_trace trace = {};
+    enum smu_return_val status;
+
+    mutex_lock(&pm_read_lock);
+    if (smu_get_codename() == CODENAME_STRIXHALO)
+        status = smu_read_pm_table_traced(g_driver.device, g_driver.pm_table,
+                                          &len, &trace);
+    else
+        status = smu_read_pm_table(g_driver.device, g_driver.pm_table, &len);
+
+    if (status == SMU_Return_OK &&
+        len == g_driver.pm_table_read_size && len <= PAGE_SIZE) {
+        memcpy(buff, g_driver.pm_table, len);
+        result = len;
+        if (trace.transfer_status == SMU_Return_CmdRejectedPrereq)
+            pr_info_ratelimited("gfxco4-runtime recovered transfer65=0x%02x retry10=0x%02x retry100=0x%02x overall=0x%02x (00=skipped)\n",
+                                trace.transfer_status, trace.retry10_status,
+                                trace.retry100_status, status);
+    } else {
+        pr_warn_ratelimited("gfxco4-runtime EIO transfer65=0x%02x retry10=0x%02x retry100=0x%02x overall=0x%02x len=%zu expected=%zu pid=%d (00=skipped)\n",
+                            trace.transfer_status, trace.retry10_status,
+                            trace.retry100_status, status, len,
+                            g_driver.pm_table_read_size, current->pid);
+    }
+    mutex_unlock(&pm_read_lock);
+    return result;
 }
 
 static ssize_t pm_table_version_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
@@ -266,6 +351,82 @@ size_t count) {
     return count;
 }
 
+/* One local request and one syscall result; never share smu_args/smu_rsp.
+ * Strix Halo support is experimental and firmware may reject the message. */
+static ssize_t igpu_co_store(struct kobject *kobj, struct kobj_attribute *attr,
+                             const char *buff, size_t count) {
+    smu_req_args_t args;
+    enum smu_return_val status;
+    int offset;
+
+    if (smu_get_codename() != CODENAME_STRIXHALO)
+        return -EOPNOTSUPP;
+    if (kstrtoint(buff, 10, &offset) || offset < -30 || offset > 0)
+        return -EINVAL;
+    smu_args_init(&args, (u32)(0x100000 + offset));
+    status = smu_send_command(g_driver.device, 0xB7, &args, MAILBOX_TYPE_RSMU);
+    switch (status) {
+        case SMU_Return_OK: return count;
+        case SMU_Return_CmdRejectedPrereq: return -EACCES;
+        case SMU_Return_UnknownCmd: case SMU_Return_Unsupported: return -EOPNOTSUPP;
+        case SMU_Return_CmdRejectedBusy: return -EBUSY;
+        case SMU_Return_CommandTimeout: return -ETIMEDOUT;
+        default: return -EIO;
+    }
+}
+
+/* Strix Halo RSMU 0x1f/0x20 candidate, experimental and explicit only.
+ * Getter and setter have local argument buffers. Readback is not proof of
+ * an electrical voltage change, and separate syscalls are not a transaction. */
+static int igpu_margin_error(enum smu_return_val status)
+{
+    switch (status) {
+    case SMU_Return_OK: return 0;
+    case SMU_Return_CmdRejectedPrereq: return -EACCES;
+    case SMU_Return_UnknownCmd: case SMU_Return_Unsupported: return -EOPNOTSUPP;
+    case SMU_Return_CmdRejectedBusy: return -EBUSY;
+    case SMU_Return_CommandTimeout: return -ETIMEDOUT;
+    default: return -EIO;
+    }
+}
+
+static ssize_t igpu_margin_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+    smu_req_args_t args;
+    int error;
+
+    if (smu_get_codename() != CODENAME_STRIXHALO)
+        return -EOPNOTSUPP;
+    smu_args_init(&args, 0);
+    error = igpu_margin_error(smu_send_command(g_driver.device, 0x20, &args, MAILBOX_TYPE_RSMU));
+    if (error)
+        return error;
+    return sysfs_emit(buf, "%d\n", (int)(s16)(u16)args.args[0]);
+}
+
+static ssize_t igpu_margin_store(struct kobject *kobj, struct kobj_attribute *attr,
+                                 const char *buf, size_t count)
+{
+    smu_req_args_t args;
+    int offset, error;
+
+    if (smu_get_codename() != CODENAME_STRIXHALO)
+        return -EOPNOTSUPP;
+    if (kstrtoint(buf, 10, &offset) || offset < -30 || offset > 0)
+        return -EINVAL;
+    smu_args_init(&args, (u32)(u16)(s16)offset);
+    error = igpu_margin_error(smu_send_command(g_driver.device, 0x1f, &args, MAILBOX_TYPE_RSMU));
+    if (error)
+        return error;
+    return count;
+}
+
+static struct kobj_attribute dev_attr_igpu_margin =
+    __ATTR(igpu_margin, S_IRUSR | S_IWUSR, igpu_margin_show, igpu_margin_store);
+
+static struct kobj_attribute dev_attr_igpu_co =
+    __ATTR(igpu_co, S_IWUSR, NULL, igpu_co_store);
+
 __RO_ATTR (drv_version);
 __RO_ATTR (version);
 __RO_ATTR (mp1_if_version);
@@ -293,6 +454,8 @@ static struct attribute *drv_attrs[MAX_ATTRS_LEN] = {
     &dev_attr_hsmp_smu_cmd.attr,
 
     &dev_attr_smn.attr,
+    &dev_attr_igpu_co.attr,
+    &dev_attr_igpu_margin.attr,
 
     // -- NOTE: Do not edit below here. --
 
@@ -336,9 +499,127 @@ static int ryzen_smu_get_version(enum smu_mailbox mb, int show) {
     return 0;
 }
 
+/* Publish size last: RyzenAdj probes it before opening the table. */
+static struct attribute *halo_pm_attrs[] = {
+    &dev_attr_pm_table_version.attr,
+    &dev_attr_pm_table.attr,
+    &dev_attr_pm_table_size.attr,
+    NULL,
+};
+static const struct attribute_group halo_pm_group = { .attrs = halo_pm_attrs };
+static const unsigned int pm_delays_ms[] = { 500, 1000, 2000, 4000, 8000, 16000 };
+static unsigned int pm_attempt;
+static bool pm_published;
+static bool late_rsmu;
+
+static void halo_pm_probe(struct work_struct *work);
+static DECLARE_DELAYED_WORK(pm_work, halo_pm_probe);
+
+static void halo_pm_probe(struct work_struct *work)
+{
+    u32 version = 0;
+    size_t len = PM_TABLE_MAX_SIZE;
+    enum smu_return_val status;
+    const char *stage = "RSMU";
+    int err;
+
+    struct pm_probe_trace trace = {};
+    u32 outer_status = 0;
+
+    ++pm_attempt;
+    if (!drv_attrs[MAX_ATTRS_LEN - 5] && !late_rsmu) {
+        status = SMU_Return_Failed;
+        if (ryzen_smu_get_version(MAILBOX_TYPE_RSMU, 0))
+            goto retry;
+        err = sysfs_create_file(g_driver.drv_kobj, &dev_attr_rsmu_cmd.attr);
+        if (err) {
+            pr_err("gfxco4: RSMU sysfs creation failed: %d\n", err);
+            return;
+        }
+        late_rsmu = true;
+    }
+
+    stage = "version";
+    status = smu_get_pm_table_version(g_driver.device, &version);
+    outer_status = status;
+    if (status != SMU_Return_OK)
+        goto retry;
+    if (version != 0x64020c && version != 0x64010c) {
+        status = SMU_Return_Unsupported;
+        goto retry;
+    }
+    if (!g_driver.pm_table) {
+        g_driver.pm_table = kzalloc(PM_TABLE_MAX_SIZE, GFP_KERNEL);
+        if (!g_driver.pm_table) {
+            pr_err("gfxco4: PM allocation failed\n");
+            return;
+        }
+    }
+    /* smu_read_pm_table already requests the transfer. Avoid two consecutive 0x65s. */
+    stage = "read";
+    status = smu_read_pm_table_traced(g_driver.device, g_driver.pm_table, &len, &trace);
+    if (status != SMU_Return_OK)
+        goto retry;
+    if (len != 0xe50 || len > PAGE_SIZE) {
+        pr_err("gfxco4: unexpected PM length %zu\n", len);
+        return;
+    }
+    pr_info("gfxco4-trace attempt=%u outer06=0x%02x base66=0x%02x inner06=0x%02x transfer65=0x%02x retry10=0x%02x retry100=0x%02x overall=0x%02x (00=skipped)\n",
+            pm_attempt, outer_status, trace.base_status, trace.version_status,
+            trace.transfer_status, trace.retry10_status, trace.retry100_status, status);
+    g_driver.pm_table_version = version;
+    g_driver.pm_table_read_size = len;
+    err = sysfs_create_group(g_driver.drv_kobj, &halo_pm_group);
+    if (err) {
+        pr_err("gfxco4: PM sysfs creation failed: %d\n", err);
+        return;
+    }
+    pm_published = true;
+    if (version == HALO_FULL_PM_VERSION && smu_get_codename() == CODENAME_STRIXHALO) {
+        err = misc_register(&snapshot_dev);
+        if (err)
+            pr_warn("gfxco4: snapshot registration failed: %d; legacy PM retained\n", err);
+        else {
+            snapshot_registered = true;
+            pr_info("gfxco4: /dev/ryzen_smu_pm_snapshot registered (%u bytes on validated open)\n",
+                    HALO_FULL_PM_SIZE);
+        }
+    }
+    pr_info("gfxco4: PM table ready on attempt %u, version %#x, %zu bytes\n",
+            pm_attempt, version, len);
+    return;
+
+retry:
+    pr_info("gfxco4-trace attempt=%u outer06=0x%02x base66=0x%02x inner06=0x%02x transfer65=0x%02x retry10=0x%02x retry100=0x%02x overall=0x%02x (00=skipped)\n",
+            pm_attempt, outer_status, trace.base_status, trace.version_status,
+            trace.transfer_status, trace.retry10_status, trace.retry100_status, status);
+    pr_warn("gfxco4: PM attempt %u/%zu, %s status %#x, version %#x\n",
+            pm_attempt, ARRAY_SIZE(pm_delays_ms), stage, status, version);
+    if (pm_attempt < ARRAY_SIZE(pm_delays_ms))
+        schedule_delayed_work(&pm_work, msecs_to_jiffies(pm_delays_ms[pm_attempt]));
+    else
+        pr_err("gfxco4: PM probe exhausted; retaining mailbox access\n");
+}
+
+static void release_smu_state(void)
+{
+    kfree(g_driver.pm_table);
+    g_driver.pm_table = NULL;
+    g_driver.pm_table_read_size = PM_TABLE_MAX_SIZE;
+    g_driver.pm_table_version = 0;
+    g_driver.drv_kobj = NULL;
+    g_driver.device = NULL;
+    memset(&drv_attrs[MAX_ATTRS_LEN - 5], 0, 5 * sizeof(drv_attrs[0]));
+    smu_cleanup();
+}
+
 static int ryzen_smu_probe(struct pci_dev *dev, const struct pci_device_id *id) {
     enum smu_return_val ret;
 
+    int err;
+
+    if (g_driver.device)
+        return -EBUSY;
     g_driver.device = dev;
 
     pr_info("loading version: %s", THIS_MODULE->version);
@@ -352,12 +633,14 @@ static int ryzen_smu_probe(struct pci_dev *dev, const struct pci_device_id *id) 
     // Detect processor class & figure out MP1/RSMU support.
     if (smu_init(g_driver.device) != 0) {
         pr_err("Failed to initialize the SMU for use");
+        release_smu_state();
         return -ENODEV;
     }
 
     // Check if MP1 is working as we guarantee this support.
     if (ryzen_smu_get_version(MAILBOX_TYPE_MP1, 1) != 0) {
         pr_err("Failed to obtain the SMU version");
+        release_smu_state();
         return -EINVAL;
     }
 
@@ -374,6 +657,9 @@ static int ryzen_smu_probe(struct pci_dev *dev, const struct pci_device_id *id) 
         pr_info("RSMU Mailbox: Disabled or not responding to commands.");
         goto _CONTINUE_SETUP;
     }
+
+    if (smu_get_codename() == CODENAME_STRIXHALO)
+        goto _CONTINUE_SETUP;
 
     // Check that PM table options are supported before adding it to the attr list
     ret = smu_transfer_table_to_dram(g_driver.device);
@@ -416,24 +702,40 @@ _CONTINUE_SETUP:
     g_driver.drv_kobj = kobject_create_and_add("ryzen_smu_drv", kernel_kobj);
     if (!g_driver.drv_kobj) {
         pr_err("Unable to create sysfs interface");
+        release_smu_state();
         return -ENOMEM;
     }
 
-    if (sysfs_create_group(g_driver.drv_kobj, &drv_attr_group))
+    err = sysfs_create_group(g_driver.drv_kobj, &drv_attr_group);
+    if (err) {
         kobject_put(g_driver.drv_kobj);
-
+        release_smu_state();
+        return err;
+    }
+    if (smu_get_codename() == CODENAME_STRIXHALO) {
+        pm_attempt = 0;
+        pm_published = late_rsmu = false;
+        schedule_delayed_work(&pm_work, msecs_to_jiffies(pm_delays_ms[0]));
+    }
     return 0;
 }
 
 static void ryzen_smu_remove(struct pci_dev *dev) {
-    // Free allocated resources as well as the SMU
-    if (g_driver.pm_table)
-        kfree(g_driver.pm_table);
-
-    if (g_driver.drv_kobj)
-        kobject_put(g_driver.drv_kobj);
-
-    smu_cleanup();
+    cancel_delayed_work_sync(&pm_work);
+    /* misc_deregister serializes with misc_open. No PM lock held here.
+     * Existing file descriptors only access their private copy. */
+    if (snapshot_registered) {
+        misc_deregister(&snapshot_dev);
+        snapshot_registered = false;
+    }
+    if (pm_published)
+        sysfs_remove_group(g_driver.drv_kobj, &halo_pm_group);
+    if (late_rsmu)
+        sysfs_remove_file(g_driver.drv_kobj, &dev_attr_rsmu_cmd.attr);
+    pm_published = late_rsmu = false;
+    sysfs_remove_group(g_driver.drv_kobj, &drv_attr_group);
+    kobject_put(g_driver.drv_kobj);
+    release_smu_state();
 }
 
 static struct pci_device_id ryzen_smu_id_table[] = {
